@@ -2,79 +2,151 @@ import SwiftUI
 
 @MainActor
 final class Model: ObservableObject {
-    @Published var devices: [Device] = []
-    @Published var selected: Device?
-    @Published var current: Spot?
-    @Published var busy = false
-    @Published var status = "Checking for a connected iPhone…"
-    @Published var isError = false
+    @Published private(set) var devices: [Device] = []
+    private(set) var labels: [String: String] = [:]
+    @Published private(set) var selected: Device?
+    // Last request accepted for the selected device; not an observed GPS reading.
+    @Published private(set) var current: Spot?
+    @Published private(set) var busy = false
+    @Published private(set) var status = "Check for a USB-connected iPhone."
+    @Published private(set) var isError = false
 
-    init() { refresh() }
+    private enum Reply {
+        case inventory(Result<[Device], DeviceScanError>)
+        case request(RunResult, Spot?, String)
+    }
+    private var visible = false
+    private var generation: UInt64 = 0
+    private var requiresChoice = false
+    private var task: Task<Void, Never>?
+    private var cancellation: RunCancellation?
+    private var drained: (() -> Void)?
 
-    func refresh() {
-        let found = Phone.devices()
-        devices = found
-        if let selected, found.contains(selected) {
-            self.selected = selected
-        } else {
-            selected = found.first { $0.isUSB } ?? found.first
-        }
-        if found.isEmpty {
-            status = "No iPhone connected. Plug it in over USB, unlock it, and tap Trust if asked."
-            isError = false
-        } else if !busy {
-            status = "Ready."
-            isError = false
+    deinit { cancellation?.cancel(); task?.cancel() }
+
+    func appear() {
+        guard !visible else { return }
+        visible = true
+        refresh() // If the previous owner is draining, finish() schedules exactly one scan.
+    }
+
+    func disappear() {
+        guard visible else { return }
+        visible = false
+        generation &+= 1
+        cancellation?.cancel()
+        task?.cancel()
+        selected = nil
+        devices = []
+        labels = [:]
+        current = nil
+        requiresChoice = false
+        isError = false
+        status = "Check for a USB-connected iPhone."
+    }
+
+    func whenDrained(_ done: @escaping () -> Void) {
+        if task == nil { done() } else { drained = done }
+    }
+
+    private func start(_ message: String, work: @escaping (RunCancellation) -> Reply) {
+        guard visible, task == nil else { return }
+        let owner = generation
+        let token = RunCancellation()
+        cancellation = token
+        busy = true
+        isError = false
+        status = message
+        task = Task.detached(priority: .userInitiated) { [weak self] in
+            let reply = Task.isCancelled ? nil : work(token)
+            await self?.finish(reply, owner: owner)
         }
     }
 
-    func apply(_ spot: Spot) {
-        guard let device = selected else { refresh(); return }
-        busy = true
-        isError = false
-        status = "Setting \(spot.city)… first run can take a while."
-
-        Task.detached(priority: .userInitiated) {
-            let result = Phone.set(spot, device: device)
-            await MainActor.run {
-                self.busy = false
-                if result.ok {
-                    self.current = spot
-                    self.status = "iPhone is now in \(spot.city)."
-                    self.isError = false
-                } else {
-                    self.status = Phone.readable(result, fallback: "pymobiledevice3 failed.")
-                    self.isError = true
+    private func finish(_ reply: Reply?, owner: UInt64) {
+        task = nil
+        cancellation = nil
+        busy = false
+        let callback = drained
+        drained = nil
+        callback?()
+        guard visible else { return }
+        guard owner == generation else { refresh(); return }
+        guard let reply else { return }
+        switch reply {
+        case .inventory(.success(let found)):
+            let previous = selected?.id
+            devices = found.filter(\.isUSB)
+            let groups = Dictionary(grouping: devices) { $0.name + " · …" + $0.id.suffix(6) }
+            labels = [:]
+            for (short, group) in groups {
+                for device in group {
+                    labels[device.id] = group.count == 1 ? short : "\(device.name) · \(device.id)"
                 }
             }
+            if let previous {
+                selected = devices.first { $0.id == previous }
+                if selected == nil { requiresChoice = true; current = nil }
+            } else if devices.count == 1, !requiresChoice {
+                selected = devices[0]
+            } else if devices.count > 1 {
+                requiresChoice = true
+            }
+            status = devices.isEmpty
+                ? "No USB-connected iPhone found. Connect and unlock your iPhone, then check again."
+                : (selected == nil ? "Choose the USB-connected iPhone you want to use." : "Ready.")
+        case .inventory(.failure(let error)):
+            if selected != nil { requiresChoice = true }
+            devices = []
+            labels = [:]
+            selected = nil
+            current = nil
+            isError = true
+            status = error.localizedDescription
+        case .request(let result, let spot, let id):
+            guard selected?.id == id else { return }
+            if result.ok {
+                current = spot
+                status = spot.map { "Tool accepted the request for \($0.city). Device location not verified." }
+                    ?? "Tool accepted the clear request. Device location not verified."
+            } else {
+                current = nil
+                isError = true
+                status = Phone.readable(result, fallback: "The request failed. Check the connection.")
+            }
+        }
+    }
+
+    func refresh() {
+        start("Checking for a connected iPhone…") { .inventory(Phone.scanDevices(cancellation: $0)) }
+    }
+
+    func select(_ id: String?) {
+        guard visible, !busy, let id, let choice = devices.first(where: { $0.id == id }),
+              choice.id != selected?.id else { return }
+        selected = choice
+        current = nil
+        status = "Ready."
+        isError = false
+    }
+
+    func apply(_ spot: Spot) {
+        guard let device = selected else { return }
+        start("Requesting \(spot.city)…") {
+            .request(Phone.set(spot, device: device, cancellation: $0), spot, device.id)
         }
     }
 
     func reset() {
-        guard let device = selected else { refresh(); return }
-        busy = true
-        isError = false
-        status = "Clearing the fake location…"
-
-        Task.detached(priority: .userInitiated) {
-            let result = Phone.clear(device: device)
-            await MainActor.run {
-                self.busy = false
-                if result.ok {
-                    self.current = nil
-                    self.status = "Cleared. The iPhone is back on its real GPS."
-                    self.isError = false
-                } else {
-                    self.status = Phone.readable(result, fallback: "Could not clear the fake location.")
-                    self.isError = true
-                }
-            }
+        guard let device = selected else { return }
+        start("Requesting a return to real GPS…") {
+            .request(Phone.clear(device: device, cancellation: $0), nil, device.id)
         }
     }
 }
 
 struct ContentView: View {
-    @StateObject private var model = Model()
+    @ObservedObject var model: Model
 
     private let spots: [Spot] = [.newYork, .london, .oxford]
 
@@ -89,6 +161,8 @@ struct ContentView: View {
         }
         .padding(22)
         .frame(width: 430, height: 412)
+        .onAppear { model.appear() }
+        .onDisappear { model.disappear() }
     }
 
     private var header: some View {
@@ -105,12 +179,23 @@ struct ContentView: View {
             Circle()
                 .fill(model.selected == nil ? Color.secondary.opacity(0.5) : Color.green)
                 .frame(width: 9, height: 9)
-            Text(model.selected.map { "\($0.name) · \($0.udid.prefix(8))…\($0.isUSB ? " · USB" : "")" }
-                 ?? "No iPhone detected")
-                .font(.system(size: 12, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
+            if !model.devices.isEmpty && (model.devices.count > 1 || model.selected == nil) {
+                Picker("USB iPhone", selection: Binding(get: { model.selected?.id }, set: model.select)) {
+                    if model.selected == nil { Text("Choose an iPhone…").tag(nil as String?) }
+                    ForEach(model.devices) { device in
+                        Text(model.labels[device.id] ?? device.name).tag(Optional(device.id))
+                    }
+                }
+                .labelsHidden()
+                .accessibilityLabel("USB iPhone")
+                .disabled(model.busy)
+            } else {
+                Text(model.selected.map { "\($0.name) · USB" } ?? "No USB iPhone selected")
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
             Spacer()
             Button("Check again") { model.refresh() }
                 .controlSize(.small)
@@ -131,7 +216,8 @@ struct ContentView: View {
                         }
                         Spacer()
                         if model.current == spot {
-                            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                            Image(systemName: "paperplane.fill")
+                                .accessibilityLabel("Last request accepted by tool")
                         }
                     }
                     .frame(maxWidth: .infinity)

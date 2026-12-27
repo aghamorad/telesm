@@ -12,11 +12,11 @@ So this is a small SwiftUI window: plug the iPhone in, hit **New York City**, **
 
 ## What it does
 
-- Detects attached devices over USB, and says so plainly when there is none.
+- Detects attached devices over USB, distinguishing a failed/malformed scan from a confirmed empty inventory. If multiple devices are present, choose the intended phone explicitly.
 - Sets the simulated location through `pymobiledevice3 developer dvt simulate-location set`.
 - Uses `--userspace`, which builds the iOS 17+ RemoteServiceDiscovery tunnel in-process in pure Python — so the app needs **no root and no admin prompt**.
 - Shows the last line of the tool's output when something fails, rather than a generic error.
-- Kills the child process on a timeout, so a half-attached phone cannot hang the window.
+- Owns at most one asynchronous action per visible window; bounds subprocess output and cancels/reaps its own direct child on timeout or close. A tool acknowledgement is not proof of actual GPS state.
 
 ## Requirements
 
@@ -29,10 +29,10 @@ The app looks for the binary at `~/.local/bin`, then `/opt/homebrew/bin`, then `
 ## Build
 
 ```bash
-./scripts/build_app.sh
+./scripts/build_app.sh --out-dir /tmp/telesm-private-build
 ```
 
-Produces `dist/Telesm.app`. It is ad-hoc signed, so the first launch may need a right-click → Open.
+Produces `/tmp/telesm-private-build/Telesm.app` from exact committed inputs. The build refuses an existing output, stages and verifies its native ad-hoc signature, and stamps source commit/tree before publication. This is a private QA candidate, not an installed or notarized release. Do not start it during offline QA; use only your own authorized test device for physical acceptance.
 
 The icon master is `Resources/AppIconSource.png`. `scripts/make_icon.sh` writes `Resources/AppIcon.icns` from it: `prepare_icon.swift` crops to the artwork's solid bounds, scales it to fill the full 1024 canvas, and backs the corners with the artwork's own border colour. The icon has to be full-bleed and fully opaque — macOS draws a pale plinth behind anything with transparent edges, which leaves the artwork looking like a small square inside a bigger one. Replace the source and re-run to change the icon; pass another file as the first argument to try one out.
 
